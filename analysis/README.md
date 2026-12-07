@@ -114,7 +114,8 @@ a false passage while the RSSI sank back slowly after the walker had stood next 
 model above. The parameters were chosen on live tests 1 and 2 (21 crossings).
 
 Later live tests with the same parameters (not logged; counts checked by the walker): with the boards about 4–5 m
-apart, not exactly facing each other, and through a wall, every crossing was counted.
+apart and not exactly facing each other, every crossing was counted. The same held through a wall: the sender stood
+in the next room, behind a wall; the receiver and the walker were on the other side, about 5 m between the boards.
 These runs have no saved logs, so they are reported as observations, not as measured detection rates.
 
 ## 4. Dry run with synthetic data
