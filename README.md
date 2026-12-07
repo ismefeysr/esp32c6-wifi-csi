@@ -22,7 +22,7 @@ Most CSI sensing setups rely on a Wi-Fi router. This project uses **no router**.
 1. Build a stable router-less CSI link between two ESP32-C6 boards.
 2. Collect labelled CSI datasets, starting with an **empty room** and a **person walking through**, across several independent sessions.
 3. Implement a **threshold-based baseline detector** and a **lightweight machine-learning classifier**, then compare them under a session-based train/test split. This comparison is the core research question of the project.
-4. Run the chosen detector on the receiver itself as an embedded FreeRTOS application. When a person passing through is detected, an **OLED display** connected to the receiver shows it, so the system works without a computer.
+4. Detect people crossing the link in real time and show each passage live (CROSSING / CLEAR and a passage counter in a browser UI).
 5. Evaluate the system experimentally and document the results in a final report.
 
 ## System overview
@@ -38,7 +38,7 @@ Most CSI sensing setups rely on a Wi-Fi router. This project uses **no router**.
 - **Sender (`firmware/csi_send`)** broadcasts ESP-NOW frames at 100 packets/s on channel 11 (HT40). It carries a sequence counter so the receiver can measure packet loss.
 - **Receiver (`firmware/csi_recv`)** captures the CSI of each frame (128 subcarriers) and streams it over UART as CSV lines.
 - **Host tools (`analysis/`)** handle link quality checks, labelled data logging, preprocessing, the baseline detector and the ML classifier. The ML classifier can export a decision tree as C code for on-device inference.
-- **Planned: OLED display on the receiver.** Once the detector runs on the ESP32-C6, the receiver will show the detection result ("empty" / "person passing") on an OLED screen in real time.
+- **Live crossing detector (`analysis/live_detector.py`)** reads the receiver in real time, counts each person crossing the link from a sharp RSSI dip and shows the result in a browser UI. It can also replay recorded files.
 
 The onboard RGB LED identifies each board at a glance: **green = sender**, **blue = receiver**.
 
@@ -47,7 +47,6 @@ The onboard RGB LED identifies each board at a glance: **green = sender**, **blu
 | Item | Details |
 |---|---|
 | Boards | 2 × ESP32-C6 development board |
-| Display (planned) | OLED module on the receiver for showing detections |
 | Framework | ESP-IDF v5.5 (target `esp32c6`) |
 | CSI stack | [Espressif esp-csi](https://github.com/espressif/esp-csi) (git submodule) |
 | Host | Python 3.10+, numpy, scipy, scikit-learn, pyserial |
@@ -97,10 +96,10 @@ Data collection, the baseline detector and the ML classifier are documented in [
 | Work package | Description | Status |
 |---|---|---|
 | WP1 | Router-less CSI link | ✅ Done: 3.1 % loss, −65 dBm in a quiet room at 2 Mbaud |
-| WP2 | Baseline detector and data collection | 🔄 Sessions 1–3 recorded at the 2 m placement (empty + walk); torso and leg placements next |
-| WP3 | Machine-learning classifier | 🔄 First leave-one-session-out results on s1–s3: 0.85 mean accuracy with empty-room calibration |
-| WP4 | On-device detection (FreeRTOS) with an OLED display showing detected passages | 🔄 Host-side prototype: live crossing detector with a browser UI (`analysis/live_detector.py`) |
-| WP5 | Experiments and final report | ⏳ Planned |
+| WP2 | Baseline detector and data collection | ✅ Four sessions recorded (s1–s3 at the 2 m placement, s4 at 1.8 m / 1.1 m height); cross-session baseline results below |
+| WP3 | Machine-learning classifier | ✅ Leave-one-session-out on s1–s3: 0.85 mean accuracy with empty-room calibration; 0.93–0.98 on the unseen s4 placement |
+| WP4 | Real-time crossing detection | ✅ Live crossing detector with a browser UI (`analysis/live_detector.py`); runs on the host, the OLED display and buzzer were dropped |
+| WP5 | Experiments and final report | 🔄 Live tests done (see [`analysis/README.md`](analysis/README.md#live-crossing-detector)); report in progress |
 
 ### Measurements so far
 
@@ -180,7 +179,7 @@ The window length and calibration length were chosen after trying a few values o
 | Decision tree (depth 4) | 0.942 (empty recall 0.87, walk recall 1.00) | 0.976 |
 | Random forest | 0.929 (empty recall 0.84, walk recall 1.00) | 0.948 |
 
-On s4 every walk window is detected; the errors are false alarms in the empty room. Here calibration does not help and costs a few points, unlike on s1–s3, so its benefit is not settled yet; the second session at this placement (s5) and the leg sessions will show which variant holds up.
+On s4 every walk window is detected; the errors are false alarms in the empty room. Here calibration does not help and costs a few points, unlike on s1–s3, so its benefit is not settled; a second session at this placement was not recorded, so this question stays open.
 
 ## Methodology principles
 
@@ -191,14 +190,14 @@ On s4 every walk window is detected; the errors are false alarms in the empty ro
 
 ## Testing and CI
 
-The pytest suite (40 tests) runs without hardware. Parsing tests use a fixture of 40 packets captured from the real receiver (`tests/fixtures/c6_capture.csv`); end-to-end tests use synthetic data in the same format.
+The pytest suite (42 tests) runs without hardware. Parsing tests use a fixture of 40 packets captured from the real receiver (`tests/fixtures/c6_capture.csv`); end-to-end tests use synthetic data in the same format.
 
 | Test file | What it covers |
 |---|---|
 | `tests/test_csi_common.py` | CSI line parsing (incl. truncated serial lines), amplitude extraction, null/guard carrier masking, Hampel filter and normalisation, windowing, motion index, file naming, sequence-based loss with sender resets, recording quality summary |
 | `tests/test_link_check.py` | Loss from the sender's sequence counter, sender reset handling, clean failure without CSI lines |
 | `tests/test_ml_classifier.py` | Window feature vector, and a check that the exported C decision tree, compiled with `cc`, predicts exactly like scikit-learn |
-| `tests/test_live_detector.py` | Live detector: packet parsing, one passage per RSSI dip, slow RSSI shifts ignored, `--use-motion`, replay time axis, UI route |
+| `tests/test_live_detector.py` | Live detector: packet parsing, one passage per crossing (also when it dips twice), slow RSSI shifts and declines ignored, `--use-motion`, countdown, replay time axis, UI route |
 | `tests/test_pipeline.py` | Synthetic data generator, baseline run, two-class classifier with C export |
 
 ```bash

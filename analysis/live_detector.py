@@ -12,10 +12,11 @@ How it works:
   elsewhere in the room mainly change the reflections.
   0. Get ready: --delay seconds (default 15) of countdown before the receiver is read.
   1. Warm-up: the first --cal seconds fill the history; nobody should cross the link.
-  2. Detection: every --every packets the mean RSSI of the last 15 packets (~0.17 s) is compared with a
-     rolling baseline, the median RSSI between 3.5 s and 0.5 s ago. dip = baseline - current and
-     score = dip / --k-rssi. A score >= 1 counts one passage and shows CROSSING for 0.8 s. A crossing
-     often breaks into two dips ~1.5-2 s apart, so no new passage is counted for --refractory seconds.
+  2. Detection: a crossing is an event. It starts at a sharp dip (the mean RSSI of the last ~0.17 s is
+     --k-rssi dB below the rolling baseline and fell by most of that within the last second) and counts
+     one passage. During the event the baseline is frozen; the event ends once the RSSI has settled for
+     --quiet seconds, either back near the baseline or steady at a new level. No new passage can start
+     before that, so a crossing that dips two or three times counts once. See CrossingDetector.
   --use-motion also scores the motion index (mean subcarrier variance of the per-packet normalised
   amplitudes over 50 packets) against its warm-up level: score = max(dip / k_rssi, z / --k-motion).
   It reacts to any movement near the link, so it is off by default.
@@ -44,19 +45,34 @@ def parse_packet(raw):
 
 
 class CrossingDetector:
-    """Feed packets with push(); update() returns the current state dict."""
+    """Feed packets with push(); update() returns the current state dict.
+
+    A crossing is an event with a start and an end, not a single peak:
+      IDLE -> ACTIVE when the RSSI dips sharply: the mean of the last `short` packets is at least k_rssi dB
+        below the rolling baseline (median of base_seconds+gap .. gap seconds ago) AND at least
+        sharp*k_rssi dB below the median of near=(1.0, 0.4) seconds ago. The second test rejects slow
+        drifts, e.g. the RSSI sinking back after someone stood next to the link. One passage is counted.
+      ACTIVE: the baseline is frozen at its value before the crossing.
+      ACTIVE -> IDLE once the signal has settled for `quiet` seconds (and the event lasted min_len):
+        either back within settle*k_rssi dB of the frozen baseline, or steady at a new level (std of the
+        last second < stable_std dB, e.g. the walker now stands next to the link).
+      No new passage can start while ACTIVE, so one crossing that dips two or three times counts once.
+    """
 
     def __init__(self, cal_seconds=10.0, k_rssi=5.0, short=15, base_seconds=3.0, gap=0.5,
-                 refractory=2.2, hold=0.8, use_motion=False, k_motion=8.0, win=50):
+                 near=(1.0, 0.4), sharp=0.8, quiet=0.6, settle=0.4, stable_std=1.2, min_len=0.8,
+                 use_motion=False, k_motion=8.0, win=50):
         self.cal_seconds, self.k_rssi, self.short = cal_seconds, k_rssi, short
-        self.base_seconds, self.gap, self.refractory, self.hold = base_seconds, gap, refractory, hold
+        self.base_seconds, self.gap, self.near, self.sharp = base_seconds, gap, near, sharp
+        self.quiet, self.settle, self.stable_std, self.min_len = quiet, settle, stable_std, min_len
         self.use_motion, self.k_motion, self.win = use_motion, k_motion, win
         self.hist = collections.deque()       # (t, rssi) over the last base_seconds + gap
         self.amp = collections.deque(maxlen=win)
         self.t0 = self.t = None
         self.n_sub, self.mask = None, None
         self.cal_motion, self.motion_ref = [], None
-        self.passages, self.last_event, self.last_high = 0, -1e9, -1e9
+        self.passages = 0
+        self.active, self.frozen, self.t_on, self.q_start = False, None, None, None
 
     def push(self, t, rssi, amp):
         if self.n_sub is None:
@@ -84,35 +100,51 @@ class CrossingDetector:
         if len(self.amp) < self.win or len(self.hist) < self.short:
             return None
         h = np.array(self.hist)
-        current = float(h[-self.short:, 1].mean())
-        older = h[h[:, 0] < self.t - self.gap, 1]
+        tt, rr = h[:, 0], h[:, 1]
+        current = float(rr[-self.short:].mean())
+        older = rr[tt < self.t - self.gap]
         baseline = float(np.median(older)) if len(older) else current
+        near = rr[(tt >= self.t - self.near[0]) & (tt < self.t - self.near[1])]
+        near_level = float(np.median(near)) if len(near) else baseline
         elapsed = self.t - self.t0
         motion = self._motion() if self.use_motion else 0.0
-        state = dict(t=round(elapsed, 2), rssi=current, ref_rssi=baseline, passages=self.passages)
         if elapsed < self.cal_seconds:
             if self.use_motion:
                 self.cal_motion.append(motion)
-            return dict(state, phase="calibrating", progress=min(elapsed / self.cal_seconds, 1.0),
+            return dict(t=round(elapsed, 2), rssi=current, ref_rssi=baseline, passages=self.passages,
+                        phase="calibrating", progress=min(elapsed / self.cal_seconds, 1.0),
                         crossing=False, score=0.0)
         if self.use_motion and self.motion_ref is None:
             m = np.array(self.cal_motion or [motion])
             scale = max(np.percentile(m, 75) - np.percentile(m, 25), 0.05 * np.median(m), 1e-12)
             self.motion_ref = (float(np.median(m)), float(scale))
-        dip = baseline - current
-        score = dip / self.k_rssi
-        z = 0.0
-        if self.use_motion:
-            z = (motion - self.motion_ref[0]) / self.motion_ref[1]
-            score = max(score, z / self.k_motion)
-        if score >= 1:
-            self.last_high = elapsed
-            if elapsed - self.last_event > self.refractory:
+        z = (motion - self.motion_ref[0]) / self.motion_ref[1] if self.use_motion else 0.0
+        z_score = z / self.k_motion if self.use_motion else 0.0
+
+        if not self.active:
+            ref = baseline
+            dip = ref - current
+            score = max(dip / self.k_rssi, z_score)
+            sharp_dip = dip >= self.k_rssi and near_level - current >= self.sharp * self.k_rssi
+            if sharp_dip or z_score >= 1:
+                self.active, self.frozen, self.t_on, self.q_start = True, baseline, elapsed, None
                 self.passages += 1
-                self.last_event = elapsed
-        crossing = elapsed - self.last_high <= self.hold
-        return dict(state, phase="detecting", crossing=crossing, passages=self.passages,
-                    score=float(score), rssi_drop=float(dip), z_motion=float(z))
+        else:
+            ref = self.frozen
+            dip = ref - current
+            score = max(dip / self.k_rssi, z_score)
+            last_s = rr[tt >= self.t - 1.0]
+            settled = (abs(dip) < self.settle * self.k_rssi or last_s.std() < self.stable_std) \
+                and z_score < self.settle
+            if settled:
+                self.q_start = elapsed if self.q_start is None else self.q_start
+                if elapsed - self.q_start >= self.quiet and elapsed - self.t_on >= self.min_len:
+                    self.active = False
+            else:
+                self.q_start = None
+        return dict(t=round(elapsed, 2), rssi=current, ref_rssi=ref, passages=self.passages,
+                    phase="detecting", crossing=self.active, score=float(score),
+                    rssi_drop=float(dip), z_motion=float(z))
 
 
 # ---------------------------------------------------------------- packet sources
@@ -270,15 +302,15 @@ def main():
                     help="get-ready seconds before the warm-up starts (0 = start at once)")
     ap.add_argument("--cal", type=float, default=10.0, help="warm-up seconds (nobody crosses)")
     ap.add_argument("--k-rssi", type=float, default=5.0, help="RSSI dip (dB) that counts as a crossing")
-    ap.add_argument("--refractory", type=float, default=2.2,
-                    help="seconds after a passage in which no new one is counted")
+    ap.add_argument("--quiet", type=float, default=0.6,
+                    help="seconds the RSSI must stay settled before a crossing ends")
     ap.add_argument("--every", type=int, default=4, help="update every N packets (~20 Hz; dips last only ~0.5 s)")
     ap.add_argument("--use-motion", action="store_true", help="also score the motion index (any movement)")
     ap.add_argument("--k-motion", type=float, default=8.0)
     ap.add_argument("--save", help="also write the received packets to this log file")
     a = ap.parse_args()
 
-    det = CrossingDetector(cal_seconds=a.cal, k_rssi=a.k_rssi, refractory=a.refractory, use_motion=a.use_motion, k_motion=a.k_motion)
+    det = CrossingDetector(cal_seconds=a.cal, k_rssi=a.k_rssi, quiet=a.quiet, use_motion=a.use_motion, k_motion=a.k_motion)
     source = replay_source(a.replay, a.speed) if a.replay else serial_source(a.port or find_port(), a.baud)
     hub = Hub()
     page = open(os.path.join(HERE, "live_ui.html"), encoding="utf8").read()

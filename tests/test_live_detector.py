@@ -15,15 +15,17 @@ def test_parse_packet_reads_rssi_and_amplitudes(c6_capture):
 
 
 def feed(det, seconds, rssi, rng, t0, motion=0.0):
-    """Push `seconds` of synthetic packets; returns (last time, list of states)."""
+    """Push `seconds` of synthetic packets; returns (last time, list of states).
+    `rssi` is a level in dBm or a function of the time since t0 (for ramps)."""
     states, n_sub = [], 52
     base = 20 + 5 * np.linspace(0, 1, n_sub)
     n = int(seconds * FS)
     for i in range(n):
         t = t0 + i / FS
+        level = rssi(t - t0) if callable(rssi) else rssi
         wave = motion * np.sin(2 * np.pi * 1.5 * t) * np.sin(np.linspace(0, 3 * np.pi, n_sub))
-        det.push(t, rssi + rng.choice([0, 0, 0, -1]), base + wave + rng.normal(0, 0.2, n_sub))
-        if i % 8 == 0:
+        det.push(t, round(level) + rng.choice([0, 0, 0, -1]), base + wave + rng.normal(0, 0.2, n_sub))
+        if i % 4 == 0:
             st = det.update()
             if st is not None:
                 states.append(st)
@@ -41,7 +43,7 @@ def test_calibrates_then_counts_one_passage_per_rssi_dip():
         t, dip = feed(det, 1.0, -75, rng, t)
         assert any(s["crossing"] for s in dip)
         t, after = feed(det, 3, -65, rng, t)
-        assert not after[-1]["crossing"]                 # back to CLEAR after the hold time
+        assert not after[-1]["crossing"]                 # event ended once the RSSI settled
     assert after[-1]["passages"] == 3
 
 
@@ -55,6 +57,29 @@ def test_slow_rssi_shift_is_not_a_passage():
     assert standing[-1]["passages"] == 0 and not standing[-1]["crossing"]
     t, dip = feed(det, 0.6, -76, rng, t)                  # then a crossing on top of the shifted level
     assert dip[-1]["passages"] == 1
+
+
+def test_crossing_that_dips_twice_counts_once():
+    # One walk through the link: dip, a short partial recovery mid-crossing, dip again.
+    rng = np.random.default_rng(3)
+    det = CrossingDetector(cal_seconds=5)
+    t, _ = feed(det, 6, -65, rng, 0.0)
+    t, _ = feed(det, 0.5, -74, rng, t)
+    t, _ = feed(det, 0.4, -66, rng, t)                     # score falls below the threshold briefly
+    t, _ = feed(det, 0.5, -75, rng, t)
+    t, after = feed(det, 3, -65, rng, t)
+    assert after[-1]["passages"] == 1 and not after[-1]["crossing"]
+
+
+def test_slow_rssi_decline_is_not_a_passage():
+    # RSSI rose while someone stood next to the link, then sinks back by 11 dB over 3 s.
+    rng = np.random.default_rng(4)
+    det = CrossingDetector(cal_seconds=5)
+    t, _ = feed(det, 6, -65, rng, 0.0)
+    t, _ = feed(det, 4, -61, rng, t)
+    t, ramp = feed(det, 3, lambda dt: -61 - 11 * dt / 3, rng, t)
+    t, after = feed(det, 3, -72, rng, t)
+    assert after[-1]["passages"] == 0
 
 
 def test_motion_index_only_counts_with_use_motion():
