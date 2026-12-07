@@ -11,6 +11,7 @@ Host-side Python tools for the router-less ESP32-C6 CSI sensing link: link quali
 | `baseline.py` | Threshold detector calibrated on empty-room recordings | WP2 |
 | `ml_classifier.py` | Feature extraction, decision tree / random forest with session-based split, C export | WP3 |
 | `live_detector.py` + `live_ui.html` | Live crossing detector with a browser UI (CROSSING / CLEAR, passage counter, RSSI and score traces); also replays recorded files | WP4 |
+| `cued_test.py` | Cued live tests (spoken cues, logged cue times) and their scoring against the detector | WP5 |
 | `make_fake_data.py` | Synthetic data in the exact receiver format, for testing code without hardware | – |
 
 ## Setup
@@ -117,6 +118,35 @@ Later live tests with the same parameters (not logged; counts checked by the wal
 apart and not exactly facing each other, every crossing was counted. The same held through a wall: the sender stood
 in the next room, behind a wall; the receiver and the walker were on the other side, about 5 m between the boards.
 These runs have no saved logs, so they are reported as observations, not as measured detection rates.
+
+### Cued tests (2026-12-07, final, parameters unchanged)
+
+`cued_test.py` runs the detector with `--save` and speaks the cues itself (macOS `say`), so the ground truth is the
+logged cue times rather than the walker's own count:
+
+```bash
+python cued_test.py cross ../data/live_test3.log -n 15   # "geç" at random 5–9 s intervals, then 20 s standing still
+python cued_test.py quiet ../data/live_test5.log         # false-alarm test: walking, sitting, standing next to the link
+python cued_test.py score ../data/live_test3.log         # replay the log through the detector and score it
+```
+
+| Test | Placement (estimated, not measured) | Counted | Extra passages | Cue → count (median) | RSSI dip per passage (median, range) |
+|---|---|---|---|---|---|
+| Live test 3 | ~2 m, boards facing each other | **15 / 15** | 0 | 2.83 s | 9.6 dB (6.5–13.7) |
+| Live test 4 | ~2.2 m, a computer monitor directly in front of the sender | **13 / 15** | 0 | 3.04 s | 7.2 dB (5.7–9.0) |
+| Live test 5 | ~2 m, 2 min of movement that never crosses the link | **0** (expected 0) | – | – | largest drop 3.2 dB |
+
+- The time from a cue to its count includes hearing the cue and walking ~1 m to the link, so it is an upper bound on
+  the detector's delay. It stayed within 2.7–3.4 s for every counted crossing.
+- The two misses of live test 4 were not lost inside another event: the RSSI fell by only 3.5 and 4.7 dB, below the
+  5 dB threshold. The monitor weakens the direct path, so the body blocks a smaller share of the signal.
+- In live test 5 the largest drop was 3.2 dB (getting up and walking on); standing ~0.5 m next to the link gave
+  1.7 dB. The weakest missed crossings of test 4 (3.5 dB) are close to this, so a lower threshold would trade misses
+  for false alarms.
+- The packet rate was ~71 Hz in all three tests (85–88 Hz in the earlier sessions); the counts were not affected.
+
+Together with live tests 1 and 2: 36 of 36 crossings counted with a clear direct path, 13 of 15 behind a monitor,
+and no false passage in any recorded test.
 
 ## 4. Dry run with synthetic data
 

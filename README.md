@@ -99,7 +99,7 @@ Data collection, the baseline detector and the ML classifier are documented in [
 | WP2 | Baseline detector and data collection | ✅ Four sessions recorded (s1–s3 at the 2 m placement, s4 at 1.8 m / 1.1 m height); cross-session baseline results below |
 | WP3 | Machine-learning classifier | ✅ Leave-one-session-out on s1–s3: 0.85 mean accuracy with empty-room calibration; 0.93–0.98 on the unseen s4 placement |
 | WP4 | Real-time crossing detection | ✅ Live crossing detector with a browser UI (`analysis/live_detector.py`); runs on the host, the OLED display and buzzer were dropped |
-| WP5 | Experiments and final report | 🔄 Live tests done (see [`analysis/README.md`](analysis/README.md#live-crossing-detector)); report in progress |
+| WP5 | Experiments and final report | 🔄 Cued live tests: 36/36 crossings with a clear path, 13/15 behind a monitor, 0 false passages (see [`analysis/README.md`](analysis/README.md#cued-tests-2026-12-07-final-parameters-unchanged)); report in progress |
 
 ### Measurements so far
 
@@ -190,7 +190,7 @@ On s4 every walk window is detected; the errors are false alarms in the empty ro
 
 ## Testing and CI
 
-The pytest suite (42 tests) runs without hardware. Parsing tests use a fixture of 40 packets captured from the real receiver (`tests/fixtures/c6_capture.csv`); end-to-end tests use synthetic data in the same format.
+The pytest suite (45 tests) runs without hardware. Parsing tests use a fixture of 40 packets captured from the real receiver (`tests/fixtures/c6_capture.csv`); end-to-end tests use synthetic data in the same format.
 
 | Test file | What it covers |
 |---|---|
@@ -198,6 +198,7 @@ The pytest suite (42 tests) runs without hardware. Parsing tests use a fixture o
 | `tests/test_link_check.py` | Loss from the sender's sequence counter, sender reset handling, clean failure without CSI lines |
 | `tests/test_ml_classifier.py` | Window feature vector, and a check that the exported C decision tree, compiled with `cc`, predicts exactly like scikit-learn |
 | `tests/test_live_detector.py` | Live detector: packet parsing, one passage per crossing (also when it dips twice), slow RSSI shifts and declines ignored, `--use-motion`, countdown, replay time axis, UI route |
+| `tests/test_cued_test.py` | Matching detected passages to logged cue times |
 | `tests/test_pipeline.py` | Synthetic data generator, baseline run, two-class classifier with C export |
 
 ```bash
